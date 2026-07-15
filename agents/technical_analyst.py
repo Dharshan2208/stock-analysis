@@ -172,29 +172,48 @@ class TechnicalAnalyst(BaseAgent):
         if n >= 15:
             metrics["rsi_14"] = round(self._compute_rsi(closes, 14), 1)
 
-        #  MACD (12, 26, 9)
+        #  MACD (12, 26, 9) — O(n) running EMA, no repeated full-series EMAs
         if n >= 26:
-            macd_line = self._ema(closes, 12) - self._ema(closes, 26)
-            metrics["macd_line"] = round(macd_line, 2)
+            multiplier_12 = 2.0 / (12 + 1)
+            multiplier_26 = 2.0 / (26 + 1)
 
-            # Build MACD series for signal line
-            macd_series = []
+            # Seed both EMAs with SMA of the first N values
+            ema12 = statistics.mean(closes[:12])  # seed at index 11
+            ema26 = statistics.mean(closes[:26])  # seed at index 25
+
+            # Warm up EMA12 from index 12 to 24 (index 25 handled in main loop)
+            for i in range(12, 25):
+                ema12 = (closes[i] - ema12) * multiplier_12 + ema12
+
+            # Compute MACD line for every bar ≥ 26 (index ≥ 25)
+            macd_values: list[float] = []
             for i in range(25, n):
-                sub = closes[: i + 1]
-                e12 = self._ema(sub, 12)
-                e26 = self._ema(sub, 26)
-                macd_series.append(e12 - e26)
+                ema12 = (closes[i] - ema12) * multiplier_12 + ema12
+                if i >= 26:
+                    ema26 = (closes[i] - ema26) * multiplier_26 + ema26
+                macd_values.append(ema12 - ema26)
 
-            if len(macd_series) >= 9:
-                signal = self._ema(macd_series, 9)
+            metrics["macd_line"] = round(macd_values[-1], 2)
+
+            if len(macd_values) >= 9:
+                multiplier_9 = 2.0 / (9 + 1)
+
+                # Signal line: EMA(9) of MACD values
+                signal = statistics.mean(macd_values[:9])  # seed
+                prev_signal = signal  # will be overwritten at the second-to-last bar
+
+                for j in range(9, len(macd_values)):
+                    signal = (macd_values[j] - signal) * multiplier_9 + signal
+                    if j == len(macd_values) - 2:
+                        prev_signal = signal
+
                 metrics["macd_signal"] = round(signal, 2)
-                hist = macd_line - signal
+                hist = macd_values[-1] - signal
                 metrics["macd_histogram"] = round(hist, 2)
 
                 # Crossover detection
-                if len(macd_series) >= 10:
-                    prev_signal = self._ema(macd_series[:-1], 9)
-                    prev_hist = macd_series[-2] - prev_signal
+                if len(macd_values) >= 10:
+                    prev_hist = macd_values[-2] - prev_signal
                     if prev_hist <= 0 < hist:
                         metrics["macd_cross"] = "bullish"
                     elif prev_hist >= 0 > hist:
