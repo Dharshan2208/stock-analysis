@@ -1,38 +1,153 @@
-# Stock Analysis Chatbot
+# Multi Agent Stock Research System
 
-This project implements a sophisticated stock analysis chatbot designed to provide comprehensive insights and recommendations for stock tickers or companies. Leveraging a suite of specialized tools, the chatbot gathers real-time market data, fundamental company information, recent news, and trend analysis to generate a concise, evidence-based sentiment.
+An explainable multi agent system for stock research.
+Type a ticker (`AAPL`) or natural language (`Analyze Microsoft`) and get a **traceable investment recommendation** with sentiment, confidence, risk, rationale, key signals, and conflicts.
 
-## Features
+Built with **LangGraph + Gemini + yfinance + Serper + Groq**, orchestrated as:
 
-- **Real-time Market Data (price_ohlcv):** Fetches the most recent market price and OHLCV (Open, High, Low, Close, Volume) data. It prioritizes intraday data (last 10 minutes/candles) and falls back to daily candles if intraday is unavailable.
-- **Fundamental Analysis (fundamentals):** Gathers rich fundamental data from Yahoo Finance, including company information (sector, industry), valuation metrics (P/E, market cap), profitability (margins, ROE), growth rates, financial health (debt, cash), and more.
-- **News Summarization (new_summariser):** Collects fresh, Google-trending news articles related to the specified stock using Serper.dev. It then downloads the full text of these articles and uses Groq's advanced LLM (llama-3.3-70b-versatile) to generate a concise, investment-relevant summary, highlighting price-moving events, numerical highlights, sentiment signals, and risks/catalysts.
-- **Trend Analysis (trend_analysis):** Performs technical trend analysis using 7-day or 30-day hourly OHLCV data. It calculates various technical indicators such as EMA crossovers, MACD, RSI, Bollinger Bands, and volume trends to provide a trend verdict and confidence score.
-- **AI-Powered Recommendations:** Synthesizes outputs from all tools into a final recommendation with a sentiment (bullish, bearish, neutral), confidence score, detailed rationale, and key signals in a structured JSON format.
+> **4 parallel analyst agents → debate → synthesis → validated recommendation**
 
-## Architecture
+---
 
-The chatbot is built using `langgraph` for managing the conversational flow and tool orchestration.
+## System Architecture
 
-- **StateGraph:** Defines the graph structure, connecting different nodes.
-- **Chatbot Node:** An LLM node that integrates with Google Generative AI (gemini-2.5-pro) and binds all financial tools. It's responsible for processing user input, calling tools, and generating the final response.
-- **ToolNode:** A prebuilt `langgraph` node that executes the defined financial analysis tools (`price_ohlcv`, `fundamentals`, `new_summariser`, `trend_analysis`).
-- **Router Node:** Directs the graph flow. If the LLM response includes tool calls, it routes to the `tools` node; otherwise, it ends the graph.
+### Excalidraw diagram (source of truth)
+
+The full architecture diagram is versioned in this repo:
+
+- **`docs/architecture.excalidraw`** — open in [excalidraw.com](https://excalidraw.com) → `Open` → load the file to view / edit / export PNG / SVG.
+
+### Mermaid Diagram
+
+```mermaid
+flowchart TB
+    User(["User Query<br/>AAPL / Analyze MSFT"]) --> CLI["CLI Entry (main.py)<br/>extract_symbol"]
+    CLI --> PREP["prepare<br/>init ResearchState"]
+
+    PREP --> MKT["Market Data Analyst<br/>OHLCV via yfinance"]
+    PREP --> FUND["Fundamentals Analyst<br/>P/E, margins, health"]
+    PREP --> TECH["Technical Analyst<br/>EMA, MACD, RSI, BB"]
+    PREP --> NEWS["News Intelligence<br/>Serper + newspaper3k + Groq llama-3.3"]
+
+    MKT --> DEBATE{"Debate Moderator<br/>challenge loop"}
+    FUND --> DEBATE
+    TECH --> DEBATE
+    NEWS --> DEBATE
+
+    DEBATE -- "max 3 rounds / until no challenge" --> SYNTH["Portfolio Synthesizer"]
+    SYNTH --> OUT(["Recommendation<br/>sentiment + confidence + risk"])
+
+    subgraph DATA["Data & LLM Layer"]
+        YF["yfinance"]
+        SERPER["Serper.dev + newspaper3k"]
+        GROQ["Groq llama-3.3-70b-versatile"]
+        GEMINI["Gemini(temp 0.23)<br/>shared by all agents"]
+    end
+
+    MKT -.-> YF
+    FUND -.-> YF
+    TECH -.-> YF
+    NEWS -.-> SERPER
+    NEWS -.-> GROQ
+    MKT -.-> GEMINI
+    FUND -.-> GEMINI
+    TECH -.-> GEMINI
+    NEWS -.-> GEMINI
+    DEBATE -.-> GEMINI
+    SYNTH -.-> GEMINI
+```
+
+### Execution flow
+
+```
+START
+  → prepare                    # phase=collecting_analyses, init ResearchState
+    → market_data_analyst      # parallel
+    → fundamentals_analyst     # parallel
+    → technical_analyst        # parallel
+    → news_intelligence_agent  # parallel
+  → begin_debate               # phase=debating, current_round=0
+  → debate_round               # DebateModerator.run_round()
+  → { debate_round ↔ synthesize }  # conditional: challenge_to != None and rounds < max
+  → synthesize                 # PortfolioSynthesizer.synthesize() → Recommendation
+  → finalize                   # phase=complete
+→ END
+```
+
+All state flows through a single validated model: `ResearchState` (`models/state.py`).
+
+| Phase | What happens | Failure mode |
+| ----- | ------------ | ------------ |
+| `prepare` | Builds `ResearchState(symbol, query, timeframe)` | Validates symbol uppercase |
+| Parallel analysts | Each returns `AgentAnalysis{summary, signals, confidence, reasoning, tool_calls}` | Per-agent fallback `AgentAnalysis(confidence=0, error)` — one failure never blocks others |
+| `begin_debate` + `debate_round` | `DebateModerator` produces `DebateRound{contributions, challenge_to}` | Error round with `debate_moderator` message, continues |
+| `synthesize` | `PortfolioSynthesizer` weighs signals + conflicts → `Recommendation` | Conservative `neutral / 0.0 / high-risk` fallback |
+| `finalize` | `phase=complete`, CLI formats with color | Errors printed separately |
+
+---
+
+## Agents (each has computational purpose — no roleplay)
+
+| Agent | File | Inputs → Outputs | Signals example |
+| ----- | ---- | ---------------- | --------------- |
+| **Market Data Analyst** | `agents/market_data_analyst.py` | OHLCV (intraday → daily fallback) via `MarketDataProvider` → price action summary | `price_vs_day_range`, `volume_spike` |
+| **Fundamentals Analyst** | `agents/fundamentals_analyst.py` | Valuation / profitability / growth / health via `FundamentalsProvider` (yfinance) | `pe_vs_sector`, `roe_strength`, `debt_risk` |
+| **Technical Analyst** | `agents/technical_analyst.py` | 7d/30d hourly OHLCV → EMA crossover, MACD, RSI, Bollinger, volume | `ema_bullish_cross`, `rsi_overbought`, `bb_squeeze` |
+| **News Intelligence** | `agents/news_intelligence_agent.py` | `Serper.dev` → `newspaper3k` full-text → `Groq llama-3.3-70b` summary → sentiment / catalysts / risks | `earnings_catalyst`, `regulatory_risk` |
+| **Debate Moderator** | `agents/debate_moderator.py` | All 4 `AgentAnalysis` → challenges (`challenge_to`) + defenses, up to `max_debate_rounds=3` | Conflict surfacing, not new signals |
+| **Portfolio Synthesizer** | `agents/portfolio_synthesizer.py` | Analyses + debate → `Recommendation{sentiment, confidence, rationale, risk_level, timeframe, key_signals, conflicting_signals}` | Final weighing |
+
+Shared LLM: `ChatGoogleGenerativeAI(model=gemini-2.5-pro, temperature=0.23)` — built once in `main.py`, injected into every agent for consistency + cost control.
+
+---
+
+## State & Explainability
+
+`models/state.py`:
+
+- `Signal{name, value, direction: bullish|bearish|neutral}`
+- `ToolCallRecord{tool_name, input, output_summary, success, error}` — full audit trail
+- `AgentAnalysis{agent_name, symbol, agent_confidence, summary, signals, reasoning, tool_calls}`
+- `DebateContribution{agent_name, message, challenge_to, supporting_evidence}` + `DebateRound`
+- `Recommendation{symbol, sentiment, confidence, rationale, risk_level, estimated_timeframe, key_signals, conflicting_signals}`
+- `ResearchState{user_query, symbol, analyses, debate_rounds, recommendation, errors, agent_execution_order, phase, current_round}`
+
+Every recommendation must explain: **supporting signals, conflicting evidence, uncertainty, assumptions, confidence**. Opaque outputs are rejected by design — see `prompts/` and `PortfolioSynthesizer`.
+
+---
+
+## Project Structure
+
+```
+main.py                  # CLI + extract_symbol + formatted output
+config/settings.py       # env, model names, max_debate_rounds, timeframe
+graphs/research_graph.py # LangGraph orchestration (prepare → parallel → debate → synthesize)
+agents/                  # 4 analysts + debate_moderator + portfolio_synthesizer + base + registry
+models/state.py          # Pydantic state (single source of truth)
+services/                # MarketDataProvider, FundamentalsProvider (yfinance), NewsProvider (serper)
+tools/                   # price_ohlcv, fundamentals, stock_news/new_summariser, trend_analysis
+prompts/                 # agent system prompts
+docs/architecture.excalidraw  # editable architecture diagram (Excalidraw)
+output/                  # example screenshots (AAPL.png, TSLA.png)
+tests/                   # graph + agent resilience tests
+```
+
+---
 
 ## Setup and Installation
 
 ### Prerequisites
 
-- Python 3.9+
-- `uv` package manager (used for dependency management and virtual environments)
+- Python 3.9+ (repo targets `>=3.14` in `pyproject.toml` — use 3.11+ if needed)
+- `uv` package manager
 - API keys for:
-  - Google Generative AI (for `ChatGoogleGenerativeAI`)
-  - Serper.dev (for `stock_news` in `tools/news.py`)
-  - Groq (for `summarize_with_groq` in `tools/news.py`)
+  - Google Generative AI (`ChatGoogleGenerativeAI` + shared Gemini)
+  - Serper.dev (`stock_news` in `tools/news.py`)
+  - Groq (`summarize_with_groq` in `tools/news.py` — `llama-3.3-70b-versatile`)
 
 ### Environment Variables
 
-Create a `.env` file in the root directory and add your API keys:
+Create `.env` in root (see `.env.example`):
 
 ```
 GOOGLE_API_KEY=your_google_generative_ai_api_key
@@ -42,62 +157,57 @@ GROQ_API_KEY=your_groq_api_key
 
 ### Installation
 
-This project uses `uv` for dependency management, a fast Python package installer and resolver.
+```bash
+git clone https://github.com/Dharshan2208/stock-analysis.git
+cd stock-analysis-chatbot
 
-1. Clone the repository:
-
-   ```bash
-   git clone https://github.com/Dharshan2208/stock-analysis-chatbot.git
-   cd stock-analysis-chatbot
-   ```
-
-2. Install `uv` (if you don't have it):
-   ```bash
-   pip install uv
-   ```
+pip install uv
+uv sync
+```
 
 ### Running the Chatbot
-
-To start the stock analyst chatbot:
 
 ```bash
 uv run main.py
 ```
 
-You can then interact with the chatbot in your terminal, providing stock tickers (e.g., 'AAPL', 'MSFT', 'TSLA') or questions to receive financial recommendations.
+Interact in terminal:
+
+```
+You: AAPL
+Researching AAPL...
+================ INVESTMENT RECOMMENDATION ================
+...
+You: Analyze MSFT
+You: What about Google (GOOGL)?
+You: exit
+```
+
+Ticker extraction (`main.py:extract_symbol`): direct `AAPL` → bracketed `Apple (AAPL)` → `Analyze X` → uppercase token.
+
+---
 
 ## Tool Details
 
-### `tools/market.py`
+### `tools/market.py` — `price_ohlcv(symbol)`
 
-Contains the `price_ohlcv` tool:
+Yahoo Finance, prioritizes 1-min intraday (last 10 candles), falls back to daily.
 
-- **`price_ohlcv(symbol: str)`**: Fetches current price and OHLCV data using Yahoo Finance. Prioritizes 1-minute intraday data, falling back to 1-day historical data.
+### `tools/fundamentals.py` — `fundamentals(symbol)`
 
-### `tools/fundamentals.py`
+Sector/industry, P/E, market cap, margins, ROE, revenue growth, debt/cash, etc.
 
-Contains the `fundamentals` tool:
+### `tools/news.py` — `stock_news` + `new_summariser(symbol)`
 
-- **`fundamentals(symbol: str)`**: Retrieves extensive fundamental data for a given stock symbol from Yahoo Finance, including valuation, profitability, growth, and financial health metrics.
+Serper.dev Google News → `newspaper3k` full-text → Groq `llama-3.3-70b-versatile` → price-moving events, numbers, sentiment, risks/catalysts.
 
-### `tools/news.py`
+### `tools/trend.py` — `trend_analysis(symbol, period=7d|30d)`
 
-Contains the `stock_news` and `new_summariser` tools:
+30-min (30d) or 1-h (7d) OHLCV → EMA, MACD, RSI, Bollinger, volume → verdict + confidence + signals.
 
-- **`stock_news(symbol: str, recency: str = "past 24 hours")`**: Fetches recent news articles for a stock using Serper.dev (Google News search).
-- **`new_summariser(symbol: str)`**: Orchestrates news fetching, full article text extraction (using `newspaper3k`), and summarization (using Groq's `llama-3.3-70b-versatile` LLM). It provides a detailed, investment-focused summary.
-
-### `tools/trend.py`
-
-Contains `price_ohlcv_month_hourly`, `price_ohlcv_weekly_hourly`, and `trend_analysis` tools:
-
-- **`price_ohlcv_month_hourly(symbol: str)`**: Retrieves approximately 30 days of 30-minute OHLCV data for trend detection.
-- **`price_ohlcv_weekly_hourly(symbol: str)`**: Retrieves 7 days of 1-hour OHLCV data for shorter-term trend analysis.
-- **`trend_analysis(symbol: str, period: str = "7d")`**: The core trend analysis engine. It processes hourly OHLCV data (7-day or 30-day based on `period`) to calculate various technical indicators (EMA, MACD, RSI, Bollinger Bands, Volume) and provides a trend verdict, confidence, and key signals.
+---
 
 ## Example Outputs
-
-Below are two example output screenshots :
 
 <p align="center">
   <img src="output/AAPL.png" alt="AAPL" width="800" />
@@ -105,13 +215,23 @@ Below are two example output screenshots :
   <img src="output/TSLA.png" alt="TSLA" width="800" />
 </p>
 
-## Note
+---
 
-- This is a personal project, and I'm actively improving it as I learn more about AI agents, and financial analysis.
-- New features, better pipelines, and more polished tooling will be added over time.
-- Expect frequent updates to structure, tools, and agent reasoning.
-- Feel free to customize and expand any part of this system depending on your future goals.
+## Editing the Diagram
+
+1. Go to [excalidraw.com](https://excalidraw.com)
+2. `Menu → Open` → select `docs/architecture.excalidraw`
+3. Edit, then `Save` back to the same file + export PNG/SVG into `docs/` if you want an inline image:
+   `docs/architecture.png` → reference as `![Architecture](docs/architecture.png)` in README.
+
+Color legend (matches Excalidraw): blue = user/io, light-blue = CLI, yellow = prepare/state, green = 4 parallel analysts, orange diamond = debate decision, purple = synthesis.
+
+---
 
 ## Contribution
 
-Feel free to fork the repository, open issues, or submit pull requests.
+Fork, open issues, or submit PRs. Keep agents purposeful, outputs evidence linked, and update `docs/architecture.excalidraw` when the graph changes.
+
+## Note
+
+Personal learning project — will improve regularly.
