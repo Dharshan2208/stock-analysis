@@ -3,7 +3,7 @@
 An explainable multi agent system for stock research.
 Type a ticker (`AAPL`) or natural language (`Analyze Microsoft`) and get a **traceable investment recommendation** with sentiment, confidence, risk, rationale, key signals, and conflicts.
 
-Built with **LangGraph + Gemini + yfinance + Serper + Groq**, orchestrated as:
+Built with **LangGraph + Gemini + yfinance + Serper**, orchestrated as:
 
 > **4 parallel analyst agents → debate → synthesis → validated recommendation**
 
@@ -11,78 +11,18 @@ Built with **LangGraph + Gemini + yfinance + Serper + Groq**, orchestrated as:
 
 ## System Architecture
 
-### Excalidraw diagram (source of truth)
+![Multi-Agent Stock Research System Architecture](docs/architecture.png)
 
-The full architecture diagram is versioned in this repo:
-
-- **`docs/architecture.excalidraw`** — open in [excalidraw.com](https://excalidraw.com) → `Open` → load the file to view / edit / export PNG / SVG.
-
-### Mermaid Diagram
-
-```mermaid
-flowchart TB
-    User(["User Query<br/>AAPL / Analyze MSFT"]) --> CLI["CLI Entry (main.py)<br/>extract_symbol"]
-    CLI --> PREP["prepare<br/>init ResearchState"]
-
-    PREP --> MKT["Market Data Analyst<br/>OHLCV via yfinance"]
-    PREP --> FUND["Fundamentals Analyst<br/>P/E, margins, health"]
-    PREP --> TECH["Technical Analyst<br/>EMA, MACD, RSI, BB"]
-    PREP --> NEWS["News Intelligence<br/>Serper + newspaper3k + Groq llama-3.3"]
-
-    MKT --> DEBATE{"Debate Moderator<br/>challenge loop"}
-    FUND --> DEBATE
-    TECH --> DEBATE
-    NEWS --> DEBATE
-
-    DEBATE -- "max 3 rounds / until no challenge" --> SYNTH["Portfolio Synthesizer"]
-    SYNTH --> OUT(["Recommendation<br/>sentiment + confidence + risk"])
-
-    subgraph DATA["Data & LLM Layer"]
-        YF["yfinance"]
-        SERPER["Serper.dev + newspaper3k"]
-        GROQ["Groq llama-3.3-70b-versatile"]
-        GEMINI["Gemini(temp 0.23)<br/>shared by all agents"]
-    end
-
-    MKT -.-> YF
-    FUND -.-> YF
-    TECH -.-> YF
-    NEWS -.-> SERPER
-    NEWS -.-> GROQ
-    MKT -.-> GEMINI
-    FUND -.-> GEMINI
-    TECH -.-> GEMINI
-    NEWS -.-> GEMINI
-    DEBATE -.-> GEMINI
-    SYNTH -.-> GEMINI
-```
-
-### Execution flow
-
-```
-START
-  → prepare                    # phase=collecting_analyses, init ResearchState
-    → market_data_analyst      # parallel
-    → fundamentals_analyst     # parallel
-    → technical_analyst        # parallel
-    → news_intelligence_agent  # parallel
-  → begin_debate               # phase=debating, current_round=0
-  → debate_round               # DebateModerator.run_round()
-  → { debate_round ↔ synthesize }  # conditional: challenge_to != None and rounds < max
-  → synthesize                 # PortfolioSynthesizer.synthesize() → Recommendation
-  → finalize                   # phase=complete
-→ END
-```
-
-All state flows through a single validated model: `ResearchState` (`models/state.py`).
+- **Editable source**: [`docs/architecture.excalidraw`](docs/architecture.excalidraw) — open in [excalidraw.com](https://excalidraw.com) (`Menu → Open`) to view, edit, or re-export.
+- **State contract**: All state flows through a single validated model: `ResearchState` (`models/state.py`).
 
 | Phase | What happens | Failure mode |
 | ----- | ------------ | ------------ |
-| `prepare` | Builds `ResearchState(symbol, query, timeframe)` | Validates symbol uppercase |
-| Parallel analysts | Each returns `AgentAnalysis{summary, signals, confidence, reasoning, tool_calls}` | Per-agent fallback `AgentAnalysis(confidence=0, error)` — one failure never blocks others |
-| `begin_debate` + `debate_round` | `DebateModerator` produces `DebateRound{contributions, challenge_to}` | Error round with `debate_moderator` message, continues |
-| `synthesize` | `PortfolioSynthesizer` weighs signals + conflicts → `Recommendation` | Conservative `neutral / 0.0 / high-risk` fallback |
-| `finalize` | `phase=complete`, CLI formats with color | Errors printed separately |
+| `prepare` | Sets `phase=collecting_analyses` and `max_debate_rounds=settings.max_debate_rounds` (default `3`) | `ResearchState` validator uppercases `symbol` |
+| Parallel analysts | Each returns `AgentAnalysis{agent_name, symbol, agent_confidence, summary, signals, reasoning, tool_calls, metadata}` | `_run_agent_node` fallback with `agent_confidence=0.0` and `metadata["error"]` — one failure never blocks others |
+| `begin_debate` + `debate_round` | `DebateModerator.run_round()` checks rule-based conflicts first (LLM JSON critique fallback) → `DebateRound{round_number, contributions}` | Error round with `debate_moderator` message, continues |
+| `synthesize` | `PortfolioSynthesizer.synthesize()` computes deterministic sentiment/confidence/risk/conflicts + LLM rationale (deterministic fallback) → `Recommendation` | Conservative `neutral / 0.0 / high` fallback |
+| `finalize` | Sets `phase=complete`, CLI formats errors & recommendation with `colorama` | Errors printed separately |
 
 ---
 
@@ -92,12 +32,12 @@ All state flows through a single validated model: `ResearchState` (`models/state
 | ----- | ---- | ---------------- | --------------- |
 | **Market Data Analyst** | `agents/market_data_analyst.py` | OHLCV (intraday → daily fallback) via `MarketDataProvider` → price action summary | `price_vs_day_range`, `volume_spike` |
 | **Fundamentals Analyst** | `agents/fundamentals_analyst.py` | Valuation / profitability / growth / health via `FundamentalsProvider` (yfinance) | `pe_vs_sector`, `roe_strength`, `debt_risk` |
-| **Technical Analyst** | `agents/technical_analyst.py` | 7d/30d hourly OHLCV → EMA crossover, MACD, RSI, Bollinger, volume | `ema_bullish_cross`, `rsi_overbought`, `bb_squeeze` |
-| **News Intelligence** | `agents/news_intelligence_agent.py` | `Serper.dev` → `newspaper3k` full-text → `Groq llama-3.3-70b` summary → sentiment / catalysts / risks | `earnings_catalyst`, `regulatory_risk` |
-| **Debate Moderator** | `agents/debate_moderator.py` | All 4 `AgentAnalysis` → challenges (`challenge_to`) + defenses, up to `max_debate_rounds=3` | Conflict surfacing, not new signals |
-| **Portfolio Synthesizer** | `agents/portfolio_synthesizer.py` | Analyses + debate → `Recommendation{sentiment, confidence, rationale, risk_level, timeframe, key_signals, conflicting_signals}` | Final weighing |
+| **Technical Analyst** | `agents/technical_analyst.py` | 6mo daily OHLCV (60 bars via `YFinanceMarketData`) → SMA 5/10/20, RSI-14, MACD (12/26/9), volatility | `sma_trend`, `rsi_overbought`, `macd_cross` |
+| **News Intelligence** | `agents/news_intelligence_agent.py` | `SerperNewsProvider` (`Serper.dev` + `newspaper3k` full-text) → regex event/sentiment signals + shared Gemini summary | `earnings_news`, `regulatory_risk`, `positive_sentiment` |
+| **Debate Moderator** | `agents/debate_moderator.py` | All 4 `AgentAnalysis` → rule-based conflicts (LLM JSON critique fallback), up to `max_debate_rounds=3` | Conflict surfacing, not new signals |
+| **Portfolio Synthesizer** | `agents/portfolio_synthesizer.py` | Analyses + debate → deterministic scoring + LLM rationale → `Recommendation{sentiment, confidence, rationale, risk_level, estimated_timeframe, key_signals, conflicting_signals}` | Final weighing |
 
-Shared LLM: `ChatGoogleGenerativeAI(model=gemini-2.5-pro, temperature=0.23)` — built once in `main.py`, injected into every agent for consistency + cost control.
+Shared LLM: `ChatGoogleGenerativeAI(model=settings.gemini_model, temperature=0.23)` (defaults to `gemini-3.5-flash` in `config/settings.py`) — built once in `main.py`, injected into every agent for consistency + cost control.
 
 ---
 
@@ -128,6 +68,7 @@ services/                # MarketDataProvider, FundamentalsProvider (yfinance), 
 tools/                   # price_ohlcv, fundamentals, stock_news/new_summariser, trend_analysis
 prompts/                 # agent system prompts
 docs/architecture.excalidraw  # editable architecture diagram (Excalidraw)
+docs/architecture.png          # rendered architecture diagram (embedded above)
 output/                  # example screenshots (AAPL.png, TSLA.png)
 tests/                   # graph + agent resilience tests
 ```
@@ -221,10 +162,9 @@ Serper.dev Google News → `newspaper3k` full-text → Groq `llama-3.3-70b-versa
 
 1. Go to [excalidraw.com](https://excalidraw.com)
 2. `Menu → Open` → select `docs/architecture.excalidraw`
-3. Edit, then `Save` back to the same file + export PNG/SVG into `docs/` if you want an inline image:
-   `docs/architecture.png` → reference as `![Architecture](docs/architecture.png)` in README.
+3. Edit, then save back to `docs/architecture.excalidraw` and re-export `docs/architecture.png` (2× scale) so the embedded README diagram stays in sync.
 
-Color legend (matches Excalidraw): blue = user/io, light-blue = CLI, yellow = prepare/state, green = 4 parallel analysts, orange diamond = debate decision, purple = synthesis.
+Color legend (matches Excalidraw): teal = entry, cyan = CLI, blue = graph nodes, amber = debate loop, green = output / yfinance, coral = external API / LLM, dashed = conditional loop.
 
 ---
 
